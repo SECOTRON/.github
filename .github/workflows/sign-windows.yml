@@ -1,0 +1,179 @@
+name: Sign Windows files
+
+# Reusable workflow: signs Windows files (exe, dll, msi, msix, ps1, ...) from a build artifact
+# with SECOTRON's Azure Artifact Signing account, verifies every Authenticode signature and
+# uploads the signed files as a new artifact.
+#
+# Caller requirements (scripts/enroll-repo.sh sets all of this up):
+#   - an environment named `release-signing` in the CALLER repo, deployment branches limited to
+#     main and v* tags, holding the variables AZURE_SIGNING_CLIENT_ID, AZURE_TENANT_ID,
+#     AZURE_SUBSCRIPTION_ID, ARTIFACT_SIGNING_ENDPOINT, ARTIFACT_SIGNING_ACCOUNT and
+#     ARTIFACT_SIGNING_PROFILE;
+#   - a federated credential on the SECOTRON signing app for
+#     <caller sub prefix>:environment:release-signing (the job below runs in that environment,
+#     and the OIDC token of a reusable workflow carries the caller's repo, not this one);
+#   - `permissions: id-token: write, contents: read` on the calling job.
+#
+# No secrets: the job logs in with GitHub OIDC; the identity holds only the Certificate Profile
+# Signer role on one certificate profile.
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Artifact with the unsigned files (uploaded earlier in the caller run).
+        type: string
+        required: true
+      signed-artifact-name:
+        description: Name of the artifact to upload with the signed files.
+        type: string
+        required: true
+      files-filter:
+        description: Comma-separated extensions or wildcards to sign, e.g. "exe,dll,msi" or "secotron-*.exe".
+        type: string
+        default: exe,dll,msi
+      recurse:
+        description: Search sub-folders of the artifact too.
+        type: boolean
+        default: true
+      description:
+        description: Optional signature description (signtool /d), shown in UAC prompts for MSIs.
+        type: string
+        default: ""
+      description-url:
+        description: Optional URL embedded in the signature (signtool /du).
+        type: string
+        default: ""
+      retention-days:
+        description: Retention of the signed artifact.
+        type: number
+        default: 7
+      environment:
+        description: Caller environment that holds the signing variables and gates the job.
+        type: string
+        default: release-signing
+      # Optional overrides; by default the values come from the caller's environment variables.
+      azure-client-id:
+        type: string
+        default: ""
+      azure-tenant-id:
+        type: string
+        default: ""
+      azure-subscription-id:
+        type: string
+        default: ""
+      endpoint:
+        type: string
+        default: ""
+      account-name:
+        type: string
+        default: ""
+      certificate-profile:
+        type: string
+        default: ""
+    outputs:
+      signed-artifact-name:
+        description: Name of the uploaded artifact with the signed files.
+        value: ${{ inputs.signed-artifact-name }}
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Sign (Artifact Signing)
+    runs-on: windows-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    permissions:
+      id-token: write # GitHub OIDC -> Entra federated credential
+      contents: read
+    env:
+      SIGN_DIR: ${{ github.workspace }}\to-sign
+    steps:
+      - name: Download unsigned files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: to-sign
+
+      - name: Check signing configuration
+        shell: pwsh
+        env:
+          CLIENT_ID: ${{ inputs.azure-client-id || vars.AZURE_SIGNING_CLIENT_ID }}
+          TENANT_ID: ${{ inputs.azure-tenant-id || vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ inputs.azure-subscription-id || vars.AZURE_SUBSCRIPTION_ID }}
+          ENDPOINT: ${{ inputs.endpoint || vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ inputs.account-name || vars.ARTIFACT_SIGNING_ACCOUNT }}
+          PROFILE: ${{ inputs.certificate-profile || vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $missing = @('CLIENT_ID', 'TENANT_ID', 'SUBSCRIPTION_ID', 'ENDPOINT', 'ACCOUNT', 'PROFILE') |
+            Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          if ($missing) {
+            Write-Error "Signing configuration missing: $($missing -join ', '). Run scripts/enroll-repo.sh in SECOTRON/.github (and finish-setup.sh once identity validation is done)."
+            exit 1
+          }
+          $count = (Get-ChildItem -Recurse -File $env:SIGN_DIR).Count
+          "Files in artifact: $count"
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ inputs.azure-client-id || vars.AZURE_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ inputs.azure-tenant-id || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ inputs.azure-subscription-id || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ inputs.endpoint || vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ inputs.account-name || vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ inputs.certificate-profile || vars.ARTIFACT_SIGNING_PROFILE }}
+          files-folder: ${{ env.SIGN_DIR }}
+          files-folder-filter: ${{ inputs.files-filter }}
+          files-folder-recurse: ${{ inputs.recurse }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: ${{ inputs.description }}
+          description-url: ${{ inputs.description-url }}
+          # Only the Azure CLI session from azure/login; no env, managed identity or browser fallbacks.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-azure-cli-credential: false
+          cache-dependencies: false
+
+      - name: Verify signatures
+        shell: pwsh
+        env:
+          FILTER: ${{ inputs.files-filter }}
+          RECURSE: ${{ inputs.recurse }}
+        run: |
+          $patterns = $env:FILTER.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } |
+            ForEach-Object { if ($_ -match '[\*\?\.]') { $_ } else { "*.$_" } }
+          $files = Get-ChildItem -Path $env:SIGN_DIR -File -Recurse:($env:RECURSE -eq 'true') |
+            Where-Object { $name = $_.Name; $patterns | Where-Object { $name -like $_ } }
+          if (-not $files) { Write-Error "No files matched '$env:FILTER'"; exit 1 }
+          "## Signed files`n`n| File | Status | Signer | Timestamp |`n| --- | --- | --- | --- |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $bad = 0
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            $rel = [IO.Path]::GetRelativePath($env:SIGN_DIR, $f.FullName)
+            $signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.GetNameInfo('SimpleName', $false) } else { '-' }
+            $ts = if ($sig.TimeStamperCertificate) { 'yes' } else { 'NO' }
+            "| ``$rel`` | $($sig.Status) | $signer | $ts |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate) {
+              Write-Error "$rel : $($sig.Status) $($sig.StatusMessage) (timestamped: $ts)"
+              $bad++
+            }
+          }
+          if ($bad) { exit 1 }
+          "Verified $($files.Count) signed file(s)."
+
+      - name: Upload signed files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.signed-artifact-name }}
+          path: to-sign
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

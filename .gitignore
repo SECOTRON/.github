@@ -1,0 +1,12 @@
+# OpenTofu: state lives in the remote backend; never commit local state, plans or overrides
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+override.tf
+*_override.tf
+terraform.tfvars
+*.local.tfvars
+.env
+.DS_Store
